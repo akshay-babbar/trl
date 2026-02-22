@@ -806,6 +806,21 @@ class GRPOConfig(BaseConfig):
             "This is described in the [DeepSeek-V3.2 paper](https://huggingface.co/papers/2512.02556)."
         },
     )
+    use_kl_in_reward: bool = field(
+        default=True,
+        metadata={
+            "help": "Whether to include the KL penalty in the reward instead of the loss. "
+            "When set to `True`, the KL penalty is subtracted from the reward before advantage calculation. "
+            "When set to `False`, the KL penalty is added to the loss term."
+        },
+    )
+    kl_estimator: str = field(
+        default="k1",
+        metadata={
+            "help": "The estimator to use for the KL divergence. "
+            "Supported values are 'k1' (log-ratio) and 'k3' (Schulman approximation)."
+        },
+    )
 
     # Parameters that control the logging
     log_completions: bool = field(
@@ -899,3 +914,8 @@ class GRPOConfig(BaseConfig):
 
         if self.delta is not None and self.use_liger_kernel:
             raise ValueError("Liger kernel does not support two-sided GRPO loss yet.")
+
+        if self.kl_estimator not in ["k1", "k3"]:
+            raise ValueError(
+                f"Invalid value for kl_estimator: {self.kl_estimator}. Must be one of 'k1' or 'k3'."
+            )

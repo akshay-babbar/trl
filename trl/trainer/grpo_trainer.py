@@ -665,11 +665,17 @@ class GRPOTrainer(BaseTrainer):
                 raise ImportError(
                     "Liger is required to use `use_liger_kernel` as the GRPO loss. Run `pip install liger-kernel`."
                 )
+
+            if not args.use_kl_in_reward and args.kl_estimator == "k1":
+                raise ValueError(
+                    "Liger kernel does not support K1 estimator in loss. Please use `use_kl_in_reward=True` or `kl_estimator='k3'`."
+                )
+
             # redirect the model.module forward to the model forward to ensure pre-forward hooks are called
             self._forward_redirection = _ForwardRedirection()
 
             self.liger_grpo_loss = LigerFusedLinearGRPOLoss(
-                beta=self.beta,
+                beta=self.beta if not args.use_kl_in_reward else 0.0,
                 epsilon_low=self.epsilon_low,
                 epsilon_high=self.epsilon_high,
                 temperature=self.temperature,
@@ -1706,8 +1712,10 @@ class GRPOTrainer(BaseTrainer):
             # When using vLLM, we always compute old_per_token_logps for importance sampling, it was shown that the
             # distribution mismatch between vLLM and the training model can be large and harm the training.
             generate_every = self.args.steps_per_generation * self.num_iterations  # generation frequency
-            if self.args.gradient_accumulation_steps % generate_every != 0 or (
-                self.use_vllm and self.vllm_importance_sampling_correction
+            if (
+                self.args.gradient_accumulation_steps % generate_every != 0
+                or (self.use_vllm and self.vllm_importance_sampling_correction)
+                or (self.beta != 0.0 and self.args.use_kl_in_reward)
             ):
                 old_per_token_logps, _ = self._get_per_token_logps_and_entropies(
                     self.model,
@@ -1804,6 +1812,22 @@ class GRPOTrainer(BaseTrainer):
         if self.multi_objective_aggregation == "sum_then_normalize":
             # Apply weights to each reward function's output and sum
             rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
+
+            if self.beta != 0.0 and self.args.use_kl_in_reward:
+                # Compute KL divergence
+                if self.args.kl_estimator == "k1":
+                    kl = old_per_token_logps - ref_per_token_logps
+                elif self.args.kl_estimator == "k3":
+                    # ratio = pi / pi_ref
+                    ratio = torch.exp(old_per_token_logps - ref_per_token_logps)
+                    # kl = ratio - log(ratio) - 1
+                    kl = ratio - (old_per_token_logps - ref_per_token_logps) - 1
+
+                # Sum KL over the sequence (masked)
+                kl_sum = (kl * completion_mask).sum(dim=1)
+                # Subtract from rewards
+                rewards = rewards - self.beta * kl_sum
+
             mean_grouped_rewards = rewards.view(-1, num_generations).mean(dim=1)
             mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(num_generations, dim=0)
             if self.scale_rewards in ["group", "none"]:
@@ -1836,6 +1860,22 @@ class GRPOTrainer(BaseTrainer):
             reward_k = (grouped - mean_k) / (std_k + 1e-4)
             reward_k = reward_k.view(-1, len(self.reward_funcs))
             rewards = (reward_k * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
+
+            if self.beta != 0.0 and self.args.use_kl_in_reward:
+                # Compute KL divergence
+                if self.args.kl_estimator == "k1":
+                    kl = old_per_token_logps - ref_per_token_logps
+                elif self.args.kl_estimator == "k3":
+                    # ratio = pi / pi_ref
+                    ratio = torch.exp(old_per_token_logps - ref_per_token_logps)
+                    # kl = ratio - log(ratio) - 1
+                    kl = ratio - (old_per_token_logps - ref_per_token_logps) - 1
+
+                # Sum KL over the sequence (masked)
+                kl_sum = (kl * completion_mask).sum(dim=1)
+                # Subtract from rewards
+                rewards = rewards - self.beta * kl_sum
+
             std_rewards = rewards.std().expand_as(rewards) if rewards.numel() > 1 else torch.zeros_like(rewards)
             advantages = (rewards - rewards.mean()) / (std_rewards + 1e-4)
             is_std_zero = torch.isclose(std_rewards, torch.zeros_like(std_rewards))  # for logging
@@ -1980,11 +2020,38 @@ class GRPOTrainer(BaseTrainer):
         )
         # Extract metrics from the liger_grpo_loss output
         # KL divergence is the first metric when beta is non-zero
-        mean_kl = metrics[0] if self.beta != 0.0 else None
+        if self.beta != 0.0 and not self.args.use_kl_in_reward:
+            mean_kl = metrics[0]
+        elif self.beta != 0.0 and self.args.use_kl_in_reward:
+            # We need to manually compute the KL divergence for logging
+            ref_per_token_logps = inputs.get("ref_per_token_logps")
+            per_token_logps = self._get_per_token_logps_and_entropies(
+                unwrapped_model,
+                input_ids,
+                attention_mask,
+                logits_to_keep,
+                pixel_values=inputs.get("pixel_values"),
+                image_grid_thw=inputs.get("image_grid_thw"),
+                pixel_attention_mask=inputs.get("pixel_attention_mask"),
+                image_sizes=inputs.get("image_sizes"),
+            )[0]
+            if self.args.kl_estimator == "k1":
+                per_token_kl = per_token_logps - ref_per_token_logps
+            elif self.args.kl_estimator == "k3":
+                per_token_kl = (
+                    torch.exp(ref_per_token_logps - per_token_logps)
+                    - (ref_per_token_logps - per_token_logps)
+                    - 1
+                )
+            completion_token_count = loss_mask.sum().clamp(min=1.0)
+            mean_kl = (per_token_kl * loss_mask).sum() / completion_token_count
+        else:
+            mean_kl = None
+
         clip_ratio = metrics[-1]
 
         mode = "train" if self.model.training else "eval"
-        if self.beta != 0.0:
+        if mean_kl is not None:
             self._metrics[mode]["kl"].append(self.accelerator.gather(mean_kl).mean().item())
         self._metrics[mode]["clip_ratio"].append(self.accelerator.gather(clip_ratio).mean().item())
         normalizer = self.current_gradient_accumulation_steps if mode == "train" else 1.0  # no accum in eval
@@ -2098,9 +2165,15 @@ class GRPOTrainer(BaseTrainer):
         # Compute the KL divergence between the model and the reference model
         if self.beta != 0.0:
             ref_per_token_logps = inputs["ref_per_token_logps"]
-            per_token_kl = (
-                torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
-            )
+            if self.args.kl_estimator == "k1":
+                per_token_kl = per_token_logps - ref_per_token_logps
+            elif self.args.kl_estimator == "k3":
+                per_token_kl = (
+                    torch.exp(ref_per_token_logps - per_token_logps)
+                    - (ref_per_token_logps - per_token_logps)
+                    - 1
+                )
+
             # Importance sampling correction for the KL divergence
             if self.args.use_bias_correction_kl:
                 per_token_kl = per_token_kl * coef_1
@@ -2135,7 +2208,7 @@ class GRPOTrainer(BaseTrainer):
         if self.use_vllm and self.vllm_importance_sampling_correction:
             per_token_loss = per_token_loss * inputs["importance_sampling_ratio"]
 
-        if self.beta != 0.0:
+        if self.beta != 0.0 and not self.args.use_kl_in_reward:
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
         mode = "train" if self.model.training else "eval"
